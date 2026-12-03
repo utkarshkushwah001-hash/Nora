@@ -1,0 +1,7 @@
+.env
+.venv/
+__pycache__/
+*.py[cod]
+companion.db
+.nora-local-data.json
+data/
