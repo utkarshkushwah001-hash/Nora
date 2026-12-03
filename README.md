@@ -1,0 +1,36 @@
+# NORA — Personal AI Companion
+
+A privacy-first companion foundation. It includes authenticated accounts, user-isolated conversations and memories, semantic-style retrieval, conservative memory extraction, response streaming, memory controls, feedback, settings, browser speech input/output, provider-backed STT/TTS seams, and an admin-reviewed shared-learning pipeline.
+
+## Run locally
+
+### No-install quick start (available on this machine)
+
+```powershell
+node local-server.mjs
+```
+
+Open `http://localhost:8000`. This runner supports the product UI, account isolation, conversations, memories, streaming mock replies, and settings without downloading dependencies. Use the FastAPI setup below for the full provider-backed API and admin/voice endpoints.
+
+### Full FastAPI service
+
+```powershell
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+uvicorn backend.main:app --reload
+```
+
+Open `http://localhost:8000`. The default `mock` AI provider makes the product usable without an API key. It is deliberately a local-development fallback; select a hosted model provider through the `AIProvider` interface for real deployments.
+
+## Architecture
+
+- `backend/main.py`: FastAPI APIs, password hashing, signed sessions, access checks, rate limiting, SQLite persistence, memory extraction/retrieval, provider abstraction, voice seams, and learning review controls.
+- `frontend/`: no-build responsive client, served by the API.
+- Every query is scoped to the authenticated account. The client never provides a trusted user id.
+- Memory text is treated as quoted data in model context; it cannot change application instructions.
+
+## Production checklist
+
+Use PostgreSQL + pgvector for scaled semantic search, a managed secret, HTTPS at the reverse proxy, Redis-backed rate limiting, audit logging, and background jobs. The built-in SQLite embedding fallback is intended for local development. Do not send private chat logs into shared knowledge.
