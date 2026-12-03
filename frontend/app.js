@@ -159,49 +159,94 @@ async function boot() {
     }
 }
 
+let listRequest = 0;
+let loadRequest = 0;
+let pendingConversation = null;
+let sending = false;
+const deletingChats = new Set();
+
+function showHistory(open) {
+    $('.shell').classList.toggle('history-open', open);
+    $('#openHistory').setAttribute('aria-expanded', String(open));
+    (open ? $('#closeHistory') : $('#openHistory')).focus();
+}
+
 async function list() {
+    const request = ++listRequest;
     try {
-        const search = $('#search')?.value || '';
+        const search = $('#search').value;
+        const conversations = await api('/conversations?q=' + encodeURIComponent(search));
+        if (request !== listRequest) return;
+        $('#history').innerHTML = conversations.map(conversation => {
+            const { id, title } = conversation;
+            const active = id === state.conversation;
+            return `<div class="conv-row">
+                <button type="button" class="conv ${active ? 'active' : ''}" data-id="${id}"
+                    aria-current="${active ? 'true' : 'false'}">${esc(title)}</button>
+                <button type="button" class="conv-delete" data-delete-chat="${id}"
+                    aria-label="Delete chat" title="Delete chat"
+                    ${deletingChats.has(id) || (active && sending) ? 'disabled' : ''}>🗑</button>
+            </div>`;
+        }).join('') || '<div class="smallcap">NO CONVERSATIONS FOUND</div>';
 
-        const cs = await api(
-            '/conversations?q=' +
-            encodeURIComponent(search)
-        );
-
-        if (!$('#history')) return;
-
-        $('#history').innerHTML =
-            cs.map(c =>
-                `<button class="conv ${c.id === state.conversation ? 'active' : ''}" data-id="${c.id}">
-                    ${esc(c.title)}
-                </button>`
-            ).join('') ||
-            '<div class="smallcap">NO CONVERSATIONS YET</div>';
-
-        document.querySelectorAll('.conv').forEach(b => {
-            b.onclick = () => load(Number(b.dataset.id));
+        $('#history').querySelectorAll('[data-id]').forEach(button => {
+            button.onclick = () => load(Number(button.dataset.id));
         });
+        $('#history').querySelectorAll('[data-delete-chat]').forEach(button => {
+            const title = button.previousElementSibling.textContent;
+            button.setAttribute('aria-label', 'Delete chat: ' + title);
+            button.onclick = () => deleteChat(Number(button.dataset.deleteChat), title, button);
+        });
+    } catch (error) {
+        if (request === listRequest) $('#historyError').textContent = error.message;
+    }
+}
 
-    } catch (err) {
-        console.error('Conversation list error:', err);
+async function deleteChat(id, title, button) {
+    if (deletingChats.has(id) || (sending && state.conversation === id)) return;
+    if (!window.confirm(`Delete “${title}” and all its messages?`)) return;
+    deletingChats.add(id);
+    button.disabled = true;
+    $('#historyError').textContent = '';
+    try {
+        await api('/conversations/' + id, { method: 'DELETE' });
+        if (pendingConversation === id) {
+            ++loadRequest;
+            pendingConversation = null;
+        }
+        if (state.conversation === id) {
+            state.conversation = null;
+            $('#chat').innerHTML = '<div class="welcome" id="welcome"><h1>Hi.</h1></div>';
+            $('#chatError').textContent = '';
+        }
+        await list();
+        $('#search').focus();
+    } catch (error) {
+        $('#historyError').textContent = error.message;
+        button.disabled = false;
+    } finally {
+        deletingChats.delete(id);
+        const currentButton = $('#history').querySelector(`[data-delete-chat="${id}"]`);
+        if (currentButton) currentButton.disabled = false;
     }
 }
 
 async function make() {
-    try {
-        const c = await api('/conversations', {
-            method: 'POST',
-            body: '{}'
-        });
+    const conversation = await api('/conversations', { method: 'POST', body: '{}' });
+    await load(conversation.id);
+    return conversation.id;
+}
 
-        await load(c.id);
-        await list();
+function scrollChatToEnd() {
+    const chat = $('#chat');
+    chat.scrollTop = chat.scrollHeight;
+}
 
-        $('#input')?.focus();
-
-    } catch (err) {
-        console.error('Could not create conversation:', err);
-    }
+function updateReply(bubble, text) {
+    const chat = $('#chat');
+    const follow = chat.contains(bubble) && chat.scrollHeight - chat.clientHeight - chat.scrollTop <= 40;
+    bubble.textContent = text;
+    if (follow) scrollChatToEnd();
 }
 
 function add(role, content, id) {
@@ -232,15 +277,11 @@ function add(role, content, id) {
 
     $('#chat')?.append(m);
 
-    if ($('#chat')) {
-        $('#chat').scrollTop = $('#chat').scrollHeight;
-    }
-
     const copyButton = m.querySelector('[data-copy]');
 
     if (copyButton) {
         copyButton.onclick = () => {
-            navigator.clipboard.writeText(content);
+            navigator.clipboard.writeText(m.querySelector('.bubble').textContent);
         };
     }
 
@@ -261,36 +302,42 @@ function add(role, content, id) {
 }
 
 async function load(id) {
+    if (deletingChats.has(id) || (sending && state.conversation !== null)) return;
+    const request = ++loadRequest;
+    pendingConversation = id;
+    $('#chatError').textContent = '';
     try {
+        const conversation = await api('/conversations/' + id);
+        if (request !== loadRequest) return;
+
         state.conversation = id;
-
-        const c = await api('/conversations/' + id);
-
         $('#chat').innerHTML = '';
+        conversation.messages.forEach(message => add(message.role, message.content, message.id));
+        if (!conversation.messages.length) add('assistant', 'Hi.');
+        scrollChatToEnd();
 
-        c.messages.forEach(m => {
-            add(m.role, m.content, m.id);
-        });
-
-        if (!c.messages.length) {
-            add('assistant', 'Hi.');
-        }
-
+        if ($('.shell').classList.contains('history-open')) showHistory(false);
         await list();
-
-    } catch (err) {
-        console.error('Load conversation error:', err);
+    } catch (error) {
+        if (request === loadRequest) {
+            const errorBox = $('.shell').classList.contains('history-open') ? $('#historyError') : $('#chatError');
+            errorBox.textContent = error.message;
+        }
+    } finally {
+        if (request === loadRequest) pendingConversation = null;
     }
 }
 
 async function send(text) {
-    if (!text || !text.trim()) return;
-
+    if (!text?.trim() || sending || pendingConversation !== null || deletingChats.has(state.conversation)) return;
+    sending = true;
+    $('#chatError').textContent = '';
+    const activeDelete = $('#history').querySelector(`[data-delete-chat="${state.conversation}"]`);
+    if (activeDelete) activeDelete.disabled = true;
     let bubble;
     try {
-        if (!state.conversation) {
-            await make();
-        }
+        const conversationId = state.conversation ?? await make();
+        if (conversationId !== state.conversation) return;
 
         add('user', text);
 
@@ -302,6 +349,7 @@ async function send(text) {
 
         const assistant = add('assistant', '');
         bubble = assistant.querySelector('.bubble');
+        scrollChatToEnd();
 
         const r = await fetch('/chat/stream', {
             method: 'POST',
@@ -312,7 +360,7 @@ async function send(text) {
             },
 
             body: JSON.stringify({
-                conversation_id: state.conversation,
+                conversation_id: conversationId,
                 content: text
             })
         });
@@ -379,12 +427,7 @@ async function send(text) {
                         whole += chunk;
                     }
 
-                    bubble.textContent = whole;
-
-                    if ($('#chat')) {
-                        $('#chat').scrollTop =
-                            $('#chat').scrollHeight;
-                    }
+                    updateReply(bubble, whole);
                 }
             }
         }
@@ -404,7 +447,7 @@ async function send(text) {
                     whole += data;
                 }
 
-                bubble.textContent = whole;
+                updateReply(bubble, whole);
             }
         }
 
@@ -439,10 +482,12 @@ async function send(text) {
 
         const message = 'I couldn’t respond just now. Please try again.';
         if (bubble) bubble.textContent = message;
-        else add('assistant', message);
+        else $('#chatError').textContent = message;
     }
 
     finally {
+        sending = false;
+        if (activeDelete) activeDelete.disabled = false;
         $('#status').innerHTML =
             '<b>●</b>READY TO LISTEN';
 
@@ -526,9 +571,27 @@ async function memories() {
 /*
  * New conversation
  */
-if ($('#newChat')) {
-    $('#newChat').onclick = make;
-}
+$('#newChat').onclick = async () => {
+    if (sending) return;
+    const button = $('#newChat');
+    button.disabled = true;
+    try {
+        await make();
+        $('#input').focus();
+    } catch (error) {
+        $('#historyError').textContent = error.message;
+    } finally {
+        button.disabled = false;
+    }
+};
+
+$('#openHistory').onclick = () => showHistory(true);
+$('#closeHistory').onclick = () => showHistory(false);
+document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && $('.shell').classList.contains('history-open')) {
+        showHistory(false);
+    }
+});
 
 
 /*

@@ -22,7 +22,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
 from passlib.context import CryptContext
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, create_engine, select
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, create_engine, delete, select
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -343,7 +343,12 @@ def conversation(cid: int, user: User = Depends(current_user), session: Session 
     c = own_conversation(cid, user, session); return {"id": c.id, "title": c.title, "messages": [{"id": m.id, "role":m.role,"content":m.content} for m in sorted(c.messages, key=lambda x:x.id)]}
 @app.delete("/conversations/{cid}")
 def delete_conversation(cid: int, user: User = Depends(current_user), session: Session = Depends(db)):
-    session.delete(own_conversation(cid, user, session)); session.commit(); return {"ok": True}
+    conversation = own_conversation(cid, user, session)
+    message_ids = select(Message.id).where(Message.conversation_id == cid)
+    session.execute(delete(Feedback).where(Feedback.message_id.in_(message_ids)))
+    session.delete(conversation)
+    session.commit()
+    return {"ok": True}
 @app.patch("/messages/{mid}")
 def edit_message(mid: int, payload: MessageEditIn, user: User = Depends(current_user), session: Session = Depends(db)):
     message=session.get(Message,mid)
