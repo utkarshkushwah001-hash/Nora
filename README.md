@@ -24,6 +24,12 @@ uvicorn backend.main:app --reload
 
 Open `http://localhost:8000`. The default `mock` AI provider makes the product usable without an API key. It is deliberately a local-development fallback; select a hosted model provider through the `AIProvider` interface for real deployments.
 
+## Local guest access
+
+When you open NORA directly on `http://localhost:8000` or `http://127.0.0.1:8000`, you can chat without signing in. Guest conversations and memories stay in the local database under a separate Guest profile. An existing valid sign-in still opens its own account.
+
+The Docker image requires sign-in by default. Set `NORA_LOCAL_GUEST=0` before starting either server if you want to require sign-in on localhost, including when running behind a reverse proxy.
+
 ## Architecture
 
 - `backend/main.py`: FastAPI APIs, password hashing, signed sessions, access checks, rate limiting, SQLite persistence, memory extraction/retrieval, provider abstraction, voice seams, and learning review controls.

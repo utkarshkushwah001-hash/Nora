@@ -23,6 +23,7 @@ from jose import JWTError, jwt
 from passlib.context import CryptContext
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, create_engine, delete, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -30,6 +31,10 @@ load_dotenv(ROOT / ".env")
 DB_URL = os.getenv("DATABASE_URL", f"sqlite:///{ROOT / 'companion.db'}")
 SECRET = os.getenv("APP_SECRET") or secrets.token_urlsafe(32)
 ALGORITHM = "HS256"
+LOCAL_GUEST_ENABLED = os.getenv("NORA_LOCAL_GUEST", "1") == "1"
+LOCAL_GUEST_EMAIL = "nora-local-guest@local.invalid"
+LOCAL_GUEST_PASSWORD = "!local-guest"
+LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
 pwd = CryptContext(schemes=["pbkdf2_sha256", "bcrypt"], deprecated="auto")
 engine = create_engine(DB_URL, connect_args={"check_same_thread": False} if DB_URL.startswith("sqlite") else {})
 SessionLocal = sessionmaker(bind=engine, autoflush=False)
@@ -105,12 +110,42 @@ def db():
 def now(): return datetime.now(timezone.utc)
 def token(user: User):
     return jwt.encode({"sub": str(user.id), "exp": now() + timedelta(days=7)}, SECRET, algorithm=ALGORITHM)
+def local_guest_allowed(request: Request) -> bool:
+    if not LOCAL_GUEST_ENABLED or not request.client or request.client.host not in LOOPBACK_HOSTS:
+        return False
+    if request.url.hostname not in LOOPBACK_HOSTS:
+        return False
+    if any(header == "forwarded" or header.startswith("x-forwarded-") for header in request.headers):
+        return False
+    origin = request.headers.get("origin")
+    return not origin or origin == f"{request.url.scheme}://{request.url.netloc}"
+
+
+def local_guest(session: Session) -> User:
+    query = select(User).where(User.email == LOCAL_GUEST_EMAIL)
+    user = session.scalar(query)
+    if user is None:
+        user = User(email=LOCAL_GUEST_EMAIL, name="Guest", password_hash=LOCAL_GUEST_PASSWORD)
+        session.add(user)
+        try:
+            session.commit()
+        except IntegrityError:
+            session.rollback()
+            user = session.scalar(query)
+    if user is None or user.password_hash != LOCAL_GUEST_PASSWORD:
+        raise HTTPException(409, "Local guest account is unavailable")
+    return user
+
+
 def current_user(
+    request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
     session: Session = Depends(db),
 ) -> User:
     unauthorized = HTTPException(401, "Sign in required", headers={"WWW-Authenticate": "Bearer"})
     if credentials is None:
+        if "authorization" not in request.headers and local_guest_allowed(request):
+            return local_guest(session)
         raise unauthorized
     try:
         claims = jwt.decode(credentials.credentials, SECRET, algorithms=[ALGORITHM], options={"require_exp": True})
@@ -118,7 +153,7 @@ def current_user(
     except (JWTError, KeyError, ValueError, TypeError):
         raise unauthorized from None
     user = session.get(User, user_id)
-    if user is None:
+    if user is None or user.email == LOCAL_GUEST_EMAIL:
         raise unauthorized
     return user
 
@@ -177,7 +212,7 @@ def redact_for_learning(text: str) -> str | None:
     return "General pattern: " + cleaned[:400]
 def is_admin(user: User):
     allowed = {item.strip().lower() for item in os.getenv("ADMIN_EMAILS", "").split(",") if item.strip()}
-    if not (user.is_admin or user.email.lower() in allowed): raise HTTPException(403, "Admin access required")
+    if user.email == LOCAL_GUEST_EMAIL or not (user.is_admin or user.email.lower() in allowed): raise HTTPException(403, "Admin access required")
 
 class AIProvider:
     async def stream(self, message: str, memories: list[Memory], shared: list[SharedKnowledge], user: User) -> AsyncIterator[str]: raise NotImplementedError
@@ -323,7 +358,7 @@ def register(payload: Credentials, session: Session = Depends(db)):
 @app.post("/auth/login")
 def login(payload: Credentials, session: Session = Depends(db)):
     u = session.scalar(select(User).where(User.email == payload.email.lower()))
-    if not u or not pwd.verify(payload.password, u.password_hash): raise HTTPException(401, "Incorrect email or password")
+    if not u or u.email == LOCAL_GUEST_EMAIL or not pwd.verify(payload.password, u.password_hash): raise HTTPException(401, "Incorrect email or password")
     return {"token": token(u), "user": {"name": u.name, "email": u.email}}
 @app.get("/settings")
 def get_settings(user: User = Depends(current_user)): return {"name": user.name, "email": user.email, "memory_enabled": user.memory_enabled, "response_length": user.response_length, "voice_speed": user.voice_speed}

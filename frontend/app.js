@@ -119,10 +119,16 @@ async function boot() {
     warmTheme();
     voiceButton();
 
-    if (!state.token) return;
-
     try {
-        const s = await api('/settings');
+        let s;
+        try {
+            s = await api('/settings');
+        } catch (error) {
+            if (error.status !== 401 || !state.token) throw error;
+            delete localStorage.token;
+            state.token = '';
+            s = await api('/settings');
+        }
 
         if ($('#userName')) {
             $('#userName').textContent = s.name;
@@ -141,9 +147,9 @@ async function boot() {
             $('#responseLength').value = s.response_length;
         }
 
-        if ($('#auth')) {
-            $('#auth').classList.add('hidden');
-        }
+        $('#auth').classList.add('hidden');
+        $('.shell').inert = false;
+        $('#chatError').textContent = '';
 
         simpleWelcome();
 
@@ -151,10 +157,12 @@ async function boot() {
 
     } catch (err) {
         if (err.status === 401) {
-            delete localStorage.token;
-            state.token = '';
+            $('#auth').classList.remove('hidden');
+            $('.shell').inert = true;
+            $('#email').focus();
         } else {
-            $('#authError').textContent = err.message;
+            const error = $('#auth').classList.contains('hidden') ? $('#chatError') : $('#authError');
+            error.textContent = err.message;
         }
     }
 }
@@ -356,7 +364,7 @@ async function send(text) {
 
             headers: {
                 'Content-Type': 'application/json',
-                Authorization: 'Bearer ' + state.token
+                ...(state.token ? { Authorization: 'Bearer ' + state.token } : {})
             },
 
             body: JSON.stringify({

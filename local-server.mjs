@@ -7,6 +7,7 @@ const file = path.join(root, '.nora-local-data.json');
 let db={users:[],conversations:[],messages:[],memories:[],feedback:[],seq:1}; try{db=JSON.parse(fs.readFileSync(file,'utf8'))}catch{};
 const env={...process.env};try{for(const line of fs.readFileSync(path.join(root,'.env'),'utf8').split(/\r?\n/)){const match=line.match(/^\s*([A-Z_][A-Z0-9_]*)\s*=\s*(.*)\s*$/);if(match&&!env[match[1]])env[match[1]]=match[2].replace(/^['"]|['"]$/g,'')}}catch{}
 const secret = env.APP_SECRET || crypto.randomBytes(32).toString('hex');
+const localGuestEmail = 'nora-local-guest@local.invalid';
 const save = () => {
   const temporary = file + '.tmp';
   fs.writeFileSync(temporary, JSON.stringify(db));
@@ -17,6 +18,21 @@ const body=req=>new Promise((ok,no)=>{let s='';req.on('data',x=>s+=x);req.on('en
 const hash=p=>crypto.pbkdf2Sync(p,'nora',120000,32,'sha256').toString('hex');
 const sign=u=>{let p=Buffer.from(JSON.stringify({id:u.id,exp:Date.now()+604800000})).toString('base64url');return p+'.'+crypto.createHmac('sha256',secret).update(p).digest('base64url')};
 const auth=req=>{try{let [p,s]=(req.headers.authorization||'').replace('Bearer ','').split('.');if(!p||!crypto.timingSafeEqual(Buffer.from(s),Buffer.from(crypto.createHmac('sha256',secret).update(p).digest('base64url'))))return null;let x=JSON.parse(Buffer.from(p,'base64url'));return x.exp>Date.now()?db.users.find(u=>u.id===x.id):null}catch{return null}};
+function localGuest(req) {
+  if ((env.NORA_LOCAL_GUEST ?? '1') !== '1' || req.socket.remoteAddress !== '127.0.0.1') return null;
+  const host = req.headers.host;
+  if (!host || !/^(?:127\.0\.0\.1|localhost)(?::\d+)?$/i.test(host)) return null;
+  if (Object.keys(req.headers).some(name => name === 'forwarded' || name.startsWith('x-forwarded-'))) return null;
+  if (req.headers.origin && req.headers.origin !== 'http://' + host) return null;
+  let user = db.users.find(item => item.email === localGuestEmail);
+  if (!user) {
+    user = {id:id(), email:localGuestEmail, name:'Guest', memory_enabled:true, response_length:'balanced'};
+    db.users.push(user);
+    save();
+  }
+  return user.password === undefined ? user : null;
+}
+
 const own=(u,cid)=>db.conversations.find(c=>c.id===Number(cid)&&c.user_id===u.id);
 const pick=(items,text)=>items[crypto.createHash('sha1').update(text+Date.now()).digest()[0]%items.length];
 const mock=(text,u,memory)=>{const clean=text.trim(),lower=clean.toLowerCase();const past=db.messages.filter(m=>m.role==='user'&&own(u,m.conversation_id)).slice(-12).map(m=>m.content);let reply;
@@ -44,7 +60,10 @@ async function replyFor(text,user,memory,history){
   if(!response.ok)throw Error('AI provider unavailable'); const data=await response.json();return data.choices?.[0]?.message?.content||mock(text,user,memory);
 }
 function serve(req,res){let p=new URL(req.url,'http://x').pathname;if(p==='/'||p==='/app.js'||p==='/admin'){let f=p==='/'?'index.html':p==='/app.js'?'app.js':'admin.html';let type=f.endsWith('.js')?'application/javascript':'text/html';res.writeHead(200,{'content-type':type});return fs.createReadStream(path.join(root,'frontend',f)).pipe(res)}return null}
-const server=http.createServer(async(req,res)=>{try{if(serve(req,res))return;let url=new URL(req.url,'http://x'),p=url.pathname,u=auth(req);if(p==='/health')return json(res,200,{ok:true,provider:'mock-local'});if(p==='/auth/register'&&req.method==='POST'){let x=await body(req);if(typeof x.email !== 'string' || !x.email.includes('@') || typeof x.password !== 'string' || x.password.length < 8)return json(res,422,{detail:'Email and an 8+ character password are required'});if(db.users.some(a=>a.email===x.email.toLowerCase()))return json(res,409,{detail:'Email already registered'});let a={id:id(),email:x.email.toLowerCase(),name:x.name||x.email.split('@')[0],password:hash(x.password),memory_enabled:true,response_length:'balanced'};db.users.push(a);save();return json(res,200,{token:sign(a),user:{name:a.name,email:a.email}})}if(p==='/auth/login'&&req.method==='POST'){let x=await body(req),a=typeof x.password === 'string' && db.users.find(z=>z.email===String(x.email).toLowerCase()&&z.password===hash(x.password));return a?json(res,200,{token:sign(a),user:{name:a.name,email:a.email}}):json(res,401,{detail:'Incorrect email or password'})}if(!u)return json(res,401,{detail:'Sign in required'});if(p==='/settings'){if(req.method==='GET')return json(res,200,{name:u.name,email:u.email,memory_enabled:u.memory_enabled,response_length:u.response_length});if (req.method !== 'PATCH') return json(res,405,{detail:'Method not allowed'});
+const server=http.createServer(async(req,res)=>{try{if(serve(req,res))return;let url=new URL(req.url,'http://x'),p=url.pathname,u=auth(req);if(p==='/health')return json(res,200,{ok:true,provider:'mock-local'});if(p==='/auth/register'&&req.method==='POST'){let x=await body(req);if(typeof x.email !== 'string' || !x.email.includes('@') || typeof x.password !== 'string' || x.password.length < 8)return json(res,422,{detail:'Email and an 8+ character password are required'});if(x.email.toLowerCase()===localGuestEmail || db.users.some(a=>a.email===x.email.toLowerCase()))return json(res,409,{detail:'Email already registered'});let a={id:id(),email:x.email.toLowerCase(),name:x.name||x.email.split('@')[0],password:hash(x.password),memory_enabled:true,response_length:'balanced'};db.users.push(a);save();return json(res,200,{token:sign(a),user:{name:a.name,email:a.email}})}if(p==='/auth/login'&&req.method==='POST'){let x=await body(req),a=typeof x.password === 'string' && db.users.find(z=>z.email===String(x.email).toLowerCase()&&z.password===hash(x.password));return a?json(res,200,{token:sign(a),user:{name:a.name,email:a.email}}):json(res,401,{detail:'Incorrect email or password'})}
+    if (!u && !('authorization' in req.headers)) u = localGuest(req);
+    if (!u) return json(res,401,{detail:'Sign in required'});
+    if(p==='/settings'){if(req.method==='GET')return json(res,200,{name:u.name,email:u.email,memory_enabled:u.memory_enabled,response_length:u.response_length});if (req.method !== 'PATCH') return json(res,405,{detail:'Method not allowed'});
       const settings = await body(req);
       if ((settings.memory_enabled !== undefined && typeof settings.memory_enabled !== 'boolean') ||
           (settings.response_length !== undefined && !['concise', 'balanced', 'detailed'].includes(settings.response_length))) {
