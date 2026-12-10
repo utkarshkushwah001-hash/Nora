@@ -8,25 +8,77 @@ const state = {
 const $ = s => document.querySelector(s);
 
 
-let selectedVoice = null;
+const synth = window.speechSynthesis;
+let playback = 0;
 
-function pickFemaleVoice() {
-    const voices = window.speechSynthesis?.getVoices() || [];
-    if (!voices.length) return null;
-
-    return (
-        voices.find(v => /Google US English|Microsoft (Jenny|Aria|Zira)|Samantha|Victoria|Karen|Moira|Tessa/i.test(v.name)) ||
-        voices.find(v => /^en/i.test(v.lang) && /female/i.test(v.name)) ||
-        voices.find(v => /^en/i.test(v.lang)) ||
-        voices[0] ||
-        null
-    );
+function voiceScore(voice) {
+    const natural = /natural|neural|premium|enhanced/i.test(voice.name);
+    const conversational = /Jenny|Aria|Sonia|Neerja|Samantha|Google .*English/i.test(voice.name);
+    const locale = navigator.language?.toLowerCase();
+    return (natural ? 100 : 0) + (conversational ? 20 : 0)
+        + (voice.lang.toLowerCase() === locale ? 8 : 0) + (voice.default ? 2 : 0);
 }
 
-selectedVoice = pickFemaleVoice();
-window.speechSynthesis?.addEventListener('voiceschanged', () => {
-    selectedVoice = pickFemaleVoice();
-});
+function availableVoices() {
+    return (synth?.getVoices() || []).slice().sort((a, b) => voiceScore(b) - voiceScore(a));
+}
+
+function preferredVoice(voices) {
+    return voices.find(v => v.voiceURI === localStorage.noraVoiceURI)
+        || voices.find(v => /^en(?:[-_]|$)/i.test(v.lang))
+        || voices.find(v => v.default);
+}
+
+function refreshVoiceChoices() {
+    const select = $('#speechVoice');
+    const voices = availableVoices();
+    select.replaceChildren(new Option('Automatic', ''));
+    for (const voice of voices) select.add(new Option(voice.name + ' (' + voice.lang + ')', voice.voiceURI));
+    select.value = voices.some(v => v.voiceURI === localStorage.noraVoiceURI) ? localStorage.noraVoiceURI : '';
+    $('#previewVoice').disabled = !synth;
+}
+
+function stopPlayback() {
+    playback++;
+    synth?.cancel();
+}
+
+function speakReply(text) {
+    stopPlayback();
+    if (!synth) return;
+    const spoken = text
+        .replace(/```[\s\S]*?```/g, ' Code is shown in the chat. ')
+        .replace(/\[([^\]]+)\]\(https?:\/\/[^)]+\)/g, '$1')
+        .replace(/https?:\/\/\S+|【[^】]*】|〖[^〗]*〗/gu, '')
+        .replace(/[*`#]+/g, '').replace(/^[ \t]*[-•]\s+/gm, '')
+        .replace(/\n+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!spoken) return;
+    const voice = preferredVoice(availableVoices());
+    const lang = voice?.lang || 'en';
+    const sentences = typeof Intl.Segmenter === 'function'
+        ? Array.from(new Intl.Segmenter(lang.replace(/_/g, '-'), {granularity:'sentence'}).segment(spoken), part => part.segment)
+        : [spoken];
+    const session = playback;
+    let index = 0;
+    function next() {
+        if (session !== playback || index >= sentences.length) return;
+        const utterance = new SpeechSynthesisUtterance(sentences[index++]);
+        if (voice) utterance.voice = voice;
+        utterance.lang = lang;
+        utterance.rate = 0.98;
+        utterance.onend = next;
+        synth.speak(utterance);
+    }
+    next();
+}
+
+refreshVoiceChoices();
+synth?.addEventListener('voiceschanged', refreshVoiceChoices);
+$('#speechVoice').onchange = event => {
+    localStorage.noraVoiceURI = event.target.value;
+    stopPlayback();
+};
+$('#previewVoice').onclick = () => speakReply("Hi, I'm Nora. Take your time. What would you like to talk about?");
 
 const api = async (path, opt = {}) => {
     const r = await fetch(path, {
@@ -101,7 +153,7 @@ function voiceButton() {
             state.voiceEnabled ? 'Voice on' : 'Voice off';
 
         if (!state.voiceEnabled) {
-            window.speechSynthesis?.cancel();
+            stopPlayback();
         }
     };
 
@@ -467,16 +519,7 @@ async function send(text) {
             state.voiceEnabled &&
             'speechSynthesis' in window
         ) {
-            const u =
-                new SpeechSynthesisUtterance(whole);
-
-            u.voice = selectedVoice;
-
-            u.rate = 0.91;
-            u.pitch = 1;
-
-            window.speechSynthesis?.cancel();
-            speechSynthesis.speak(u);
+            speakReply(whole);
         }
 
         if (!whole) {
@@ -728,7 +771,7 @@ if ($('#saveSettings')) {
 if ($('#stopSpeech')) {
 
     $('#stopSpeech').onclick = () =>
-        window.speechSynthesis?.cancel();
+        stopPlayback();
 }
 
 
