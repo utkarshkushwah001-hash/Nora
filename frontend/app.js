@@ -10,6 +10,19 @@ const $ = s => document.querySelector(s);
 
 const synth = window.speechSynthesis;
 let playback = 0;
+const catActivities = new Set();
+let typingPause;
+
+function catActivity(activity, active) {
+    if (active) catActivities.add(activity);
+    else catActivities.delete(activity);
+    $('#chatCat').classList.toggle('awake', catActivities.size > 0);
+}
+
+function endTyping() {
+    clearTimeout(typingPause);
+    catActivity('typing', false);
+}
 
 function voiceScore(voice) {
     const natural = /natural|neural|premium|enhanced/i.test(voice.name);
@@ -40,6 +53,7 @@ function refreshVoiceChoices() {
 
 function stopPlayback() {
     playback++;
+    catActivity('voice', false);
     synth?.cancel();
 }
 
@@ -61,11 +75,21 @@ function speakReply(text) {
     const session = playback;
     let index = 0;
     function next() {
-        if (session !== playback || index >= sentences.length) return;
+        if (session !== playback) return;
+        if (index >= sentences.length) {
+            catActivity('voice', false);
+            return;
+        }
         const utterance = new SpeechSynthesisUtterance(sentences[index++]);
         if (voice) utterance.voice = voice;
         utterance.lang = lang;
         utterance.rate = 0.98;
+        utterance.onstart = () => {
+            if (session === playback) catActivity('voice', true);
+        };
+        utterance.onerror = () => {
+            if (session === playback) catActivity('voice', false);
+        };
         utterance.onend = next;
         synth.speak(utterance);
     }
@@ -391,6 +415,8 @@ async function load(id) {
 async function send(text) {
     if (!text?.trim() || sending || pendingConversation !== null || deletingChats.has(state.conversation)) return;
     sending = true;
+    catActivity('reply', true);
+    endTyping();
     $('#chatError').textContent = '';
     const activeDelete = $('#history').querySelector(`[data-delete-chat="${state.conversation}"]`);
     if (activeDelete) activeDelete.disabled = true;
@@ -538,6 +564,7 @@ async function send(text) {
 
     finally {
         sending = false;
+        catActivity('reply', false);
         if (activeDelete) activeDelete.disabled = false;
         $('#status').innerHTML =
             '<b>●</b>READY TO LISTEN';
@@ -671,7 +698,11 @@ if ($('#composer')) {
  */
 if ($('#input')) {
 
+    $('#input').addEventListener('blur', endTyping);
     $('#input').oninput = e => {
+        clearTimeout(typingPause);
+        catActivity('typing', Boolean(e.target.value));
+        typingPause = setTimeout(endTyping, 1400);
 
         e.target.style.height = '';
 
@@ -809,6 +840,7 @@ if ($('#mic')) {
         $('#status').innerHTML =
             '<b>●</b>LISTENING';
 
+        r.onstart = () => catActivity('mic', true);
         r.onresult = e => {
 
             $('#input').value =
@@ -820,6 +852,7 @@ if ($('#mic')) {
         r.onend = () => {
 
             state.recognition = null;
+            catActivity('mic', false);
 
             $('#mic').classList.remove('listening');
 
@@ -827,7 +860,13 @@ if ($('#mic')) {
                 '<b>●</b>READY TO LISTEN';
         };
 
-        r.start();
+        r.onerror = () => catActivity('mic', false);
+        try {
+            r.start();
+        } catch (error) {
+            r.onend();
+            $('#chatError').textContent = error.message;
+        }
     };
 }
 
