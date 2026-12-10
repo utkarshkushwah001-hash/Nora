@@ -10,7 +10,7 @@ A privacy-first companion foundation. It includes authenticated accounts, user-i
 node local-server.mjs
 ```
 
-Open `http://localhost:8000`. This runner supports the product UI, account isolation, conversations, memories, streaming mock replies, and settings without downloading dependencies. Use the FastAPI setup below for the full provider-backed API and admin/voice endpoints.
+Open `http://localhost:8000`. This runner supports the product UI, account isolation, conversations, memories, model-backed chat replies, and settings without downloading dependencies. Use the FastAPI setup below for the full provider-backed API and admin/voice endpoints.
 
 ### Full FastAPI service
 
@@ -29,6 +29,10 @@ Open `http://localhost:8000`. The default `mock` AI provider makes the product u
 When you open NORA directly on `http://localhost:8000` or `http://127.0.0.1:8000`, you can chat without signing in. Guest conversations and memories stay in the local database under a separate Guest profile. An existing valid sign-in still opens its own account.
 
 The Docker image requires sign-in by default. Set `NORA_LOCAL_GUEST=0` before starting either server if you want to require sign-in on localhost, including when running behind a reverse proxy.
+
+## Chat model setup
+
+In the project-root `.env`, set `AI_PROVIDER=groq`, `GROQ_MODEL=openai/gpt-oss-120b`, and `GROQ_API_KEY` to your own key. Restart the server after editing the file. Both servers send recent turns from the selected conversation to the configured model. The Groq GPT-OSS models can use browser search for changing facts. The Node runner reports the selected provider, model and search capability at `/health`. Demo mode requires no key. It cannot verify current events.
 
 ## Architecture
 

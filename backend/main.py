@@ -215,28 +215,19 @@ def is_admin(user: User):
     if user.email == LOCAL_GUEST_EMAIL or not (user.is_admin or user.email.lower() in allowed): raise HTTPException(403, "Admin access required")
 
 class AIProvider:
-    async def stream(self, message: str, memories: list[Memory], shared: list[SharedKnowledge], user: User) -> AsyncIterator[str]: raise NotImplementedError
+    async def stream(self, message: str, memories: list[Memory], shared: list[SharedKnowledge], user: User, history: list[dict]) -> AsyncIterator[str]: raise NotImplementedError
 class MockProvider(AIProvider):
-    async def stream(self, message: str, memories: list[Memory], shared: list[SharedKnowledge], user: User) -> AsyncIterator[str]:
-        context = " ".join(m.content for m in memories[:2])
-        opener = f"I'm going to be direct, {user.name or 'there'}: "
-        if re.search(r"(progress|stuck|procrastinat|avoid)", message, re.I):
-            answer = opener + "wanting progress and doing the uncomfortable work are different things. Name the next concrete action that takes under 30 minutes, do it today, then judge the plan by evidence—not intention."
-        elif "?" in message:
-            answer = opener + "the answer depends on the constraints you have not named. State your goal, deadline, and what you have already tried; then we can choose a realistic next move."
-        else:
-            answer = opener + "I hear what you're saying. Let's separate the feeling from the decision: what outcome do you want, and what are you willing to change to get it?"
-        if context: answer += f" I'll keep this relevant to what you've shared: {context}."
-        for word in answer.split(" "):
-            yield word + " "
-            await asyncio.sleep(.018)
+    async def stream(self, message: str, memories: list[Memory], shared: list[SharedKnowledge], user: User, history: list[dict]) -> AsyncIterator[str]:
+        yield "Demo mode is active. Configure AI_PROVIDER=groq and GROQ_API_KEY in the project .env, then restart NORA for model-backed replies."
+
 class GroqProvider(AIProvider):
     async def stream(
         self,
         message: str,
         memories: list[Memory],
         shared: list[SharedKnowledge],
-        user: User
+        user: User,
+        history: list[dict]
     ) -> AsyncIterator[str]:
         key = os.getenv("GROQ_API_KEY")
 
@@ -256,7 +247,7 @@ class GroqProvider(AIProvider):
         payload = {
             "model": os.getenv(
                 "GROQ_MODEL",
-                "llama-3.3-70b-versatile"
+                "openai/gpt-oss-120b"
             ),
             "stream": True,
             "messages": [
@@ -272,12 +263,18 @@ class GroqProvider(AIProvider):
                         f"Response preference: {user.response_length}."
                     )
                 },
+                *history,
                 {
                     "role": "user",
                     "content": message
                 }
             ]
         }
+
+        if payload["model"] in {"openai/gpt-oss-20b", "openai/gpt-oss-120b"}:
+            payload["tools"] = [{"type": "browser_search"}]
+            payload["messages"][0]["content"] += " Use search for current facts including officeholders. Cite official URLs. Say when verification fails. Keep personal context out of searches."
+        payload["messages"][0]["content"] += " Answer clear questions directly. Respond warmly to feelings. Today is " + now().date().isoformat()
 
         async with httpx.AsyncClient(timeout=90) as client:
             async with client.stream(
@@ -427,6 +424,10 @@ async def chat(payload: ChatIn, user: User = Depends(current_user), session: Ses
 
 async def stream_reply(payload: ChatIn, user: User, session: Session, *, persist_user: bool = True):
     c=own_conversation(payload.conversation_id,user,session)
+    previous = list(session.scalars(select(Message).where(Message.conversation_id == c.id).order_by(Message.id.desc()).limit(13)))
+    if not persist_user and previous and previous[0].role == "user":
+        previous.pop(0)
+    history = [{"role": m.role, "content": m.content} for m in reversed(previous[:12])]
     if persist_user: session.add(Message(conversation_id=c.id,role="user",content=payload.content))
     if c.title=="New conversation": c.title=payload.content[:70]
     c.updated_at=now(); session.commit()
@@ -447,7 +448,8 @@ async def stream_reply(payload: ChatIn, user: User, session: Session, *, persist
                 payload.content,
                 relevant,
                 shared,
-                user
+                user,
+                history
             ):
                 parts.append(chunk)
                 yield f"data: {json.dumps(chunk)}\n\n"

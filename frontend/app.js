@@ -374,8 +374,8 @@ async function send(text) {
         });
 
         if (!r.ok) {
-            const errorText = await r.text();
-            throw new Error(errorText);
+            const body = await r.json().catch(() => ({}));
+            throw new Error(body.detail || 'The chat service is unavailable.');
         }
 
         if (!r.body) {
@@ -488,7 +488,7 @@ async function send(text) {
 
         console.error('Chat error:', err);
 
-        const message = 'I couldn’t respond just now. Please try again.';
+        const message = err.message || 'The chat service is unavailable.';
         if (bubble) bubble.textContent = message;
         else $('#chatError').textContent = message;
     }
