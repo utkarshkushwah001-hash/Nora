@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import hashlib
 import math
 import os
 import re
@@ -183,15 +184,15 @@ def tokenize(value: str) -> set[str]: return set(re.findall(r"[a-zA-Z]{3,}", val
 def local_embedding(value: str) -> list[float]:
     # Deterministic lightweight fallback. Replace with pgvector/OpenAI embeddings in production.
     buckets = [0.0] * 64
-    for word in tokenize(value): buckets[hash(word) % 64] += 1
+    for word in tokenize(value): buckets[hashlib.sha256(word.encode()).digest()[0] % 64] += 1
     norm = math.sqrt(sum(x*x for x in buckets)) or 1
     return [x/norm for x in buckets]
 def similarity(a: list[float], b: list[float]) -> float: return sum(x*y for x, y in zip(a, b))
 def relevant_memories(session: Session, user_id: int, query: str, limit: int = 5) -> list[Memory]:
     q = local_embedding(query); rows = session.scalars(select(Memory).where(Memory.user_id == user_id)).all()
     def score(m: Memory):
-        try: vector = json.loads(m.embedding) if m.embedding else local_embedding(m.content)
-        except json.JSONDecodeError: vector = local_embedding(m.content)
+        # Older databases contain buckets from a process-specific hash seed.
+        vector = local_embedding(m.content)
         return similarity(q, vector) * .75 + m.importance * .25
     return sorted(rows, key=score, reverse=True)[:limit]
 def extract_memory(message: str) -> tuple[str, str, float] | None:
@@ -288,11 +289,6 @@ class GroqProvider(AIProvider):
             ) as response:
 
                 if response.status_code != 200:
-                    error_body = await response.aread()
-                    print(
-                        "GROQ ERROR:",
-                        error_body.decode(errors="replace")
-                    )
                     response.raise_for_status()
 
                 async for line in response.aiter_lines():
@@ -390,11 +386,11 @@ def edit_message(mid: int, payload: MessageEditIn, user: User = Depends(current_
 @app.post("/conversations/{cid}/regenerate")
 async def regenerate(cid: int, user: User = Depends(current_user), session: Session = Depends(db)):
     conversation=own_conversation(cid,user,session)
-    user_messages=[m for m in conversation.messages if m.role=="user"]
-    if not user_messages: raise HTTPException(422,"No user message to regenerate")
-    last_assistant=next((m for m in reversed(conversation.messages) if m.role=="assistant"),None)
-    if last_assistant: session.delete(last_assistant); session.commit()
-    return await stream_reply(ChatIn(conversation_id=cid,content=user_messages[-1].content),user,session,persist_user=False)
+    latest = max((m for m in conversation.messages if m.role == "user"), key=lambda m: m.id, default=None)
+    if latest is None: raise HTTPException(422, "No user message to regenerate")
+    answer = max((m for m in conversation.messages if m.role == "assistant" and m.id > latest.id), key=lambda m: m.id, default=None)
+    return await stream_reply(ChatIn(conversation_id=cid, content=latest.content), user, session,
+                              persist_user=False, replace_id=answer.id if answer else None)
 @app.get("/memories")
 def memories(user: User = Depends(current_user), session: Session = Depends(db)):
     return [{"id":m.id,"content":m.content,"category":m.category,"importance":m.importance,"confidence":m.confidence,"why":"Saved because it may improve relevant future conversations."} for m in session.scalars(select(Memory).where(Memory.user_id == user.id).order_by(Memory.importance.desc())).all()]
@@ -422,9 +418,10 @@ async def chat(payload: ChatIn, user: User = Depends(current_user), session: Ses
     return await stream_reply(payload, user, session)
 
 
-async def stream_reply(payload: ChatIn, user: User, session: Session, *, persist_user: bool = True):
+async def stream_reply(payload: ChatIn, user: User, session: Session, *, persist_user: bool = True, replace_id: int | None = None):
     c=own_conversation(payload.conversation_id,user,session)
     previous = list(session.scalars(select(Message).where(Message.conversation_id == c.id).order_by(Message.id.desc()).limit(13)))
+    previous = [m for m in previous if m.id != replace_id]
     if not persist_user and previous and previous[0].role == "user":
         previous.pop(0)
     history = [{"role": m.role, "content": m.content} for m in reversed(previous[:12])]
@@ -454,12 +451,25 @@ async def stream_reply(payload: ChatIn, user: User, session: Session, *, persist
                 parts.append(chunk)
                 yield f"data: {json.dumps(chunk)}\n\n"
 
-        except Exception as e:
-            print("NORA PROVIDER ERROR:", repr(e))
-            error_text = f"Provider error: {e}"
-            parts.append(f"[{error_text}]")
-            yield f"data: {json.dumps(error_text)}\n\n"
-        reply="".join(parts); s=SessionLocal(); s.add(Message(conversation_id=c.id,role="assistant",content=reply)); s.commit(); s.close(); yield "event: done\ndata: done\n\n"
+        except Exception as error:
+            status = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None
+            detail = {401:"Check the provider API key.", 429:"Provider rate limit reached. Please retry later."}.get(status, "The AI provider could not finish this reply. Please try again.")
+            yield f"event: error\ndata: {json.dumps(detail)}\n\n"
+            return
+        reply = "".join(parts)
+        if not reply.strip():
+            yield 'event: error\ndata: "The model returned an empty reply."\n\n'
+            return
+        with SessionLocal() as writer:
+            if writer.get(Conversation, payload.conversation_id) is None:
+                return
+            if replace_id is not None:
+                writer.execute(delete(Feedback).where(Feedback.message_id == replace_id))
+                writer.execute(delete(Message).where(Message.id == replace_id))
+            message = Message(conversation_id=payload.conversation_id, role="assistant", content=reply)
+            writer.add(message)
+            writer.commit()
+            yield f"id: {message.id}\nevent: done\ndata: done\n\n"
     return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control":"no-cache"})
 @app.post("/feedback")
 def feedback(payload: FeedbackIn, user: User=Depends(current_user),session: Session=Depends(db)):

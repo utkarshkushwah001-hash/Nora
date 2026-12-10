@@ -369,20 +369,17 @@ function add(role, content, id) {
         };
     }
 
-    if (id) {
-        const up = m.querySelector('[data-up]');
-        const down = m.querySelector('[data-down]');
-
-        if (up) {
-            up.onclick = () => feedback(id, 1);
-        }
-
-        if (down) {
-            down.onclick = () => feedback(id, -1);
-        }
-    }
-
+    bindRating(m, id);
     return m;
+}
+
+function bindRating(article, id) {
+    for (const [selector, rating] of [['[data-up]', 1], ['[data-down]', -1]]) {
+        const button = article.querySelector(selector);
+        if (!button) continue;
+        button.hidden = !id;
+        button.onclick = id ? () => feedback(id, rating, article) : null;
+    }
 }
 
 async function load(id) {
@@ -465,6 +462,7 @@ async function send(text) {
 
         let buffer = '';
         let whole = '';
+        let completed = false;
 
         while (true) {
             const { value, done } = await reader.read();
@@ -485,7 +483,13 @@ async function send(text) {
 
                 // The backend's closing marker is "event: done\ndata: done" --
                 // skip it entirely so its data line never gets appended as text.
-                if (lines.some(l => l.trim() === 'event: done')) {
+                if (lines.includes('event: error')) {
+                    throw new Error(JSON.parse(lines.find(line => line.startsWith('data: ')).slice(6)));
+                }
+                if (lines.includes('event: done')) {
+                    completed = true;
+                    const id = Number(lines.find(line => line.startsWith('id: '))?.slice(4));
+                    if (Number.isSafeInteger(id) && id > 0) bindRating(assistant, id);
                     continue;
                 }
 
@@ -537,6 +541,8 @@ async function send(text) {
             }
         }
 
+        if (!completed) throw new Error('The connection closed before the reply finished.');
+
         /*
          * Voice response.
          */
@@ -558,6 +564,7 @@ async function send(text) {
         console.error('Chat error:', err);
 
         const message = err.message || 'The chat service is unavailable.';
+        if (!$('#input').value) $('#input').value = text;
         if (bubble) bubble.textContent = message;
         else $('#chatError').textContent = message;
     }
@@ -573,7 +580,9 @@ async function send(text) {
     }
 }
 
-async function feedback(id, rating) {
+async function feedback(id, rating, article) {
+    const buttons = article.querySelectorAll('[data-up], [data-down]');
+    buttons.forEach(button => { button.disabled = true; });
     try {
         await api('/feedback', {
             method: 'POST',
@@ -582,14 +591,17 @@ async function feedback(id, rating) {
                 rating: rating
             })
         });
+        article.querySelector('.msg-actions').append(document.createTextNode(' Feedback saved'));
     } catch (err) {
-        console.error('Feedback error:', err);
+        buttons.forEach(button => { button.disabled = false; });
+        $('#chatError').textContent = err.message;
     }
 }
 
 async function memories() {
     try {
         modal('memoryModal');
+        $('#memoryError').textContent = '';
 
         const ms = await api('/memories');
 
@@ -621,19 +633,23 @@ async function memories() {
         document.querySelectorAll('.delete').forEach(b => {
             b.onclick = async () => {
 
-                await api(
-                    '/memories/' + b.dataset.id,
-                    {
-                        method: 'DELETE'
-                    }
-                );
+                try {
+                    await api(
+                        '/memories/' + b.dataset.id,
+                        {
+                            method: 'DELETE'
+                        }
+                    );
 
-                memories();
+                    memories();
+                } catch (error) {
+                    $('#memoryError').textContent = error.message;
+                }
             };
         });
 
     } catch (err) {
-        console.error('Memory error:', err);
+        $('#memoryError').textContent = err.message;
     }
 }
 
@@ -756,18 +772,22 @@ if ($('#memoryForm')) {
 
         if (!value) return;
 
-        await api('/memories', {
-            method: 'POST',
+        try {
+            await api('/memories', {
+                method: 'POST',
 
-            body: JSON.stringify({
-                content: value,
-                category: 'context'
-            })
-        });
+                body: JSON.stringify({
+                    content: value,
+                    category: 'context'
+                })
+            });
 
-        $('#memoryInput').value = '';
+            $('#memoryInput').value = '';
 
-        memories();
+            memories();
+        } catch (error) {
+            $('#memoryError').textContent = error.message;
+        }
     };
 }
 
@@ -779,19 +799,23 @@ if ($('#saveSettings')) {
 
     $('#saveSettings').onclick = async () => {
 
-        await api('/settings', {
-            method: 'PATCH',
+        try {
+            await api('/settings', {
+                method: 'PATCH',
 
-            body: JSON.stringify({
-                memory_enabled:
-                    $('#memoryEnabled').checked,
+                body: JSON.stringify({
+                    memory_enabled:
+                        $('#memoryEnabled').checked,
 
-                response_length:
-                    $('#responseLength').value
-            })
-        });
+                    response_length:
+                        $('#responseLength').value
+                })
+            });
 
-        modal('settingsModal', false);
+            modal('settingsModal', false);
+        } catch (error) {
+            $('#settingsError').textContent = error.message;
+        }
     };
 }
 

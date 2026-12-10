@@ -4,7 +4,9 @@ A privacy-first companion foundation. It includes authenticated accounts, user-i
 
 ## Run locally
 
-### No-install quick start (available on this machine)
+### Recommended local launch
+
+On Windows with Node.js 20 or later installed, double-click **Start NORA.cmd** to open NORA in your browser. Keep the server window open. For model-backed replies, complete the chat model setup below. You can also start the same server manually.
 
 ```powershell
 node local-server.mjs
@@ -40,6 +42,10 @@ In the project-root `.env`, set `AI_PROVIDER=groq`, `GROQ_MODEL=openai/gpt-oss-1
 - `frontend/`: no-build responsive client, served by the API.
 - Every query is scoped to the authenticated account. The client never provides a trusted user id.
 - Memory text is treated as quoted data in model context; it cannot change application instructions.
+
+## Regression checks
+
+With Node.js and the Python requirements installed, run `python tests/smoke.py` to check both servers with temporary data and no provider calls.
 
 ## Production checklist
 
